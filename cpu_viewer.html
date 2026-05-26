@@ -104,6 +104,7 @@
   .spike-item:hover { background: #30363d; }
   .spike-time { color: #58a6ff; }
   .spike-val { color: #f85149; float: right; font-weight: 600; }
+  .spike-procs { color: #8b949e; font-size: 10px; line-height: 1.35; margin-top: 4px; white-space: normal; }
 
   .progress-overlay {
     position: fixed; inset: 0; background: rgba(13, 17, 23, .85);
@@ -125,6 +126,7 @@
   .u-tooltip-row { display: flex; justify-content: space-between; gap: 12px; line-height: 1.5; }
   .u-tooltip-time { color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 4px; margin-bottom: 4px; }
   .u-tooltip-color { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+  .u-tooltip-section { color: #8b949e; border-top: 1px solid #30363d; padding-top: 4px; margin-top: 4px; }
 
   .empty-state {
     display: flex; align-items: center; justify-content: center;
@@ -169,7 +171,7 @@
       <div class="empty-state" id="emptyState">
         <div class="big">📈</div>
         <div>选择一个 CPU 日志文件开始</div>
-        <div style="font-size: 11px;">支持格式：timestamp,total,core0,core1,...</div>
+        <div style="font-size: 11px;">支持格式：timestamp,total,core0,core1,...,proc1_name,proc1_cpu,...</div>
       </div>
     </div>
   </div>
@@ -194,15 +196,17 @@
 <script>
 const TOTAL_COLOR = '#ffd33d';
 const CORE_COLORS = ['#58a6ff','#3fb950','#a371f7','#79c0ff','#56d364','#bc8cff','#7ee787','#8cc8ff','#ff7b72','#f0883e','#ffa657','#ff9492','#c9d1d9','#d29922','#f85149'];
-function colorFor(name, i) {
-  return name.toLowerCase() === 'total' ? TOTAL_COLOR : CORE_COLORS[i % CORE_COLORS.length];
-}
 
 let rawData = null;
 let plot = null;
 let columns = [];
+let cpuColumns = [];
+let columnRoles = [];
+let cpuColumnIndexes = [];
+let processPairs = [];
 let spikes = [];
 let currentDownsample = 1;
+let currentDisplayIndexes = null;
 const seriesVisibility = {};
 
 const fileInput = document.getElementById('fileInput');
@@ -222,6 +226,94 @@ fileInput.addEventListener('change', e => {
   if (e.target.files.length) loadFile(e.target.files[0]);
 });
 
+function parseCsvLine(line) {
+  const out = [];
+  let value = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          value += '"';
+          i++;
+        } else {
+          quoted = false;
+        }
+      } else {
+        value += ch;
+      }
+    } else if (ch === ',') {
+      out.push(value);
+      value = '';
+    } else if (ch === '"' && value === '') {
+      quoted = true;
+    } else {
+      value += ch;
+    }
+  }
+  out.push(value);
+  return out;
+}
+
+function buildColumnMetadata(header) {
+  columns = header.slice(1);
+  cpuColumns = [];
+  columnRoles = [];
+  cpuColumnIndexes = [];
+  processPairs = [];
+
+  const nameIndexes = new Map();
+  for (let i = 0; i < columns.length; i++) {
+    const name = columns[i];
+    const nameMatch = name.match(/^proc(\d+)_name$/i);
+    const cpuMatch = name.match(/^proc(\d+)_cpu$/i);
+
+    if (nameMatch) {
+      const rank = +nameMatch[1];
+      columnRoles[i] = { type: 'procName', rank };
+      nameIndexes.set(rank, i);
+    } else if (cpuMatch) {
+      const rank = +cpuMatch[1];
+      columnRoles[i] = { type: 'procCpu', rank };
+    } else {
+      columnRoles[i] = { type: 'cpu', seriesIdx: cpuColumns.length };
+      cpuColumnIndexes.push(i);
+      cpuColumns.push(name);
+    }
+  }
+
+  for (let i = 0; i < columns.length; i++) {
+    const role = columnRoles[i];
+    if (role.type !== 'procCpu') continue;
+    processPairs.push({ rank: role.rank, nameIdx: nameIndexes.get(role.rank), cpuIdx: i });
+  }
+  processPairs.sort((a, b) => a.rank - b.rank);
+}
+
+function parseDataRow(parts, tsChunks, seriesChunks, processRows) {
+  const t = Date.parse(parts[0]);
+  if (isNaN(t)) return false;
+
+  tsChunks.push(t / 1000);
+  for (let i = 0; i < cpuColumnIndexes.length; i++) {
+    const sourceIdx = cpuColumnIndexes[i];
+    const v = +(parts[sourceIdx + 1] ?? '');
+    seriesChunks[i].push(isNaN(v) ? null : v);
+  }
+
+  if (processPairs.length) {
+    const row = [];
+    for (const pair of processPairs) {
+      const name = pair.nameIdx === undefined ? '' : (parts[pair.nameIdx + 1] ?? '').trim();
+      const cpu = +(parts[pair.cpuIdx + 1] ?? '');
+      if (name && !isNaN(cpu) && cpu > 0) row.push({ name, cpu });
+    }
+    processRows.push(row);
+  }
+  return true;
+}
+
 async function loadFile(file) {
   dropText.textContent = file.name + ' (' + (file.size/1024/1024).toFixed(2) + ' MB)';
   showProgress(true, '准备解析…');
@@ -235,6 +327,7 @@ async function loadFile(file) {
   let leftover = '';
   const tsChunks = [];
   const seriesChunks = [];
+  const processRows = [];
   let numCols = 0;
   let rowCount = 0;
   let lastUpdate = performance.now();
@@ -250,22 +343,15 @@ async function loadFile(file) {
     for (const line of lines) {
       if (!line) continue;
       if (header === null) {
-        header = line.split(',').map(s => s.trim());
-        columns = header.slice(1);
+        header = parseCsvLine(line).map(s => s.trim());
+        buildColumnMetadata(header);
         numCols = columns.length;
-        for (let i = 0; i < numCols; i++) seriesChunks.push([]);
+        for (let i = 0; i < cpuColumns.length; i++) seriesChunks.push([]);
         continue;
       }
-      const parts = line.split(',');
+      const parts = parseCsvLine(line);
       if (parts.length < numCols + 1) continue;
-      const t = Date.parse(parts[0]);
-      if (isNaN(t)) continue;
-      tsChunks.push(t / 1000);
-      for (let i = 0; i < numCols; i++) {
-        const v = +parts[i+1];
-        seriesChunks[i].push(isNaN(v) ? null : v);
-      }
-      rowCount++;
+      if (parseDataRow(parts, tsChunks, seriesChunks, processRows)) rowCount++;
     }
     const now = performance.now();
     if (now - lastUpdate > 50) {
@@ -275,17 +361,9 @@ async function loadFile(file) {
     }
   }
   if (leftover) {
-    const parts = leftover.split(',');
+    const parts = parseCsvLine(leftover);
     if (parts.length >= numCols + 1) {
-      const t = Date.parse(parts[0]);
-      if (!isNaN(t)) {
-        tsChunks.push(t / 1000);
-        for (let i = 0; i < numCols; i++) {
-          const v = +parts[i+1];
-          seriesChunks[i].push(isNaN(v) ? null : v);
-        }
-        rowCount++;
-      }
+      if (parseDataRow(parts, tsChunks, seriesChunks, processRows)) rowCount++;
     }
   }
 
@@ -295,7 +373,7 @@ async function loadFile(file) {
   const ts = new Float64Array(tsChunks);
   const series = seriesChunks.map(arr => Float32Array.from(arr));
 
-  rawData = { ts, series };
+  rawData = { ts, series, processes: processRows.length ? processRows : null };
   buildSeriesList();
   computeSpikes();
   renderChart();
@@ -314,25 +392,42 @@ function updateProgress(pct, text) {
   if (text) document.getElementById('progressText').textContent = text;
 }
 
-// 降采样：取桶内最大值，保留毛刺
-function downsample(ts, values, factor) {
-  if (factor <= 1) return [ts, values];
-  const n = ts.length;
+function buildDownsampleIndexes(values, factor) {
+  if (factor <= 1) return null;
+  const n = values.length;
   const outLen = Math.ceil(n / factor);
-  const outT = new Float64Array(outLen);
-  const outV = new Float32Array(outLen);
+  const indexes = new Uint32Array(outLen);
   for (let i = 0; i < outLen; i++) {
     const start = i * factor;
     const end = Math.min(start + factor, n);
     let maxV = -Infinity, maxIdx = start;
     for (let j = start; j < end; j++) {
       const v = values[j];
-      if (v != null && v > maxV) { maxV = v; maxIdx = j; }
+      if (v != null && !isNaN(v) && v > maxV) { maxV = v; maxIdx = j; }
     }
-    outT[i] = ts[maxIdx];
-    outV[i] = maxV === -Infinity ? NaN : maxV;
+    indexes[i] = maxIdx;
   }
-  return [outT, outV];
+  return indexes;
+}
+
+function takeByIndexes(values, indexes, Type = Float32Array) {
+  if (!indexes) return values;
+  const out = new Type(indexes.length);
+  for (let i = 0; i < indexes.length; i++) out[i] = values[indexes[i]];
+  return out;
+}
+
+// 降采样：按 total 的桶内最大值取点，保留整机 CPU 毛刺和原始采样点映射
+function downsampleSeries(ts, series, factor) {
+  if (factor <= 1) return { ts, series, indexes: null };
+  const anchorIdx = cpuColumns.findIndex(c => c.toLowerCase() === 'total');
+  const anchor = series[anchorIdx >= 0 ? anchorIdx : 0];
+  const indexes = buildDownsampleIndexes(anchor, factor);
+  return {
+    ts: takeByIndexes(ts, indexes, Float64Array),
+    series: series.map(values => takeByIndexes(values, indexes)),
+    indexes,
+  };
 }
 
 // 默认不降采样（保证显示真实值）；只在数据非常大时才降采样
@@ -347,6 +442,32 @@ function getSeriesVisible(name) {
   return name.toLowerCase() === 'total';
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getProcessesForRawIndex(rawIdx) {
+  if (!rawData || !rawData.processes) return [];
+  return rawData.processes[rawIdx] || [];
+}
+
+function getProcessesForDisplayIndex(displayIdx) {
+  const rawIdx = currentDisplayIndexes ? currentDisplayIndexes[displayIdx] : displayIdx;
+  return getProcessesForRawIndex(rawIdx);
+}
+
+function renderProcessRows(processes, emptyText = '') {
+  if (!processes.length) return emptyText;
+  return processes.map(p => (
+    `<div class="u-tooltip-row"><span>${escapeHtml(p.name)}</span><b>${p.cpu.toFixed(1)}%</b></div>`
+  )).join('');
+}
+
 function renderChart() {
   if (!rawData) return;
   if (plot) { plot.destroy(); plot = null; }
@@ -355,22 +476,17 @@ function renderChart() {
   const factor = dsSel === 'auto' ? autoDownsampleFactor(rawData.ts.length) : +dsSel;
   currentDownsample = factor;
 
-  let ts = rawData.ts;
-  const seriesData = [];
-  for (let i = 0; i < rawData.series.length; i++) {
-    const [t, v] = downsample(rawData.ts, rawData.series[i], factor);
-    if (i === 0) ts = t;
-    seriesData.push(v);
-  }
+  const sampled = downsampleSeries(rawData.ts, rawData.series, factor);
+  currentDisplayIndexes = sampled.indexes;
 
-  const data = [ts, ...seriesData];
+  const data = [sampled.ts, ...sampled.series];
 
   const seriesConfig = [{}];
   // 先收集所有系列配置
   const seriesEntries = [];
   let coreIdx = 0;
-  for (let i = 0; i < columns.length; i++) {
-    const c = columns[i];
+  for (let i = 0; i < cpuColumns.length; i++) {
+    const c = cpuColumns[i];
     const isTotal = c.toLowerCase() === 'total';
     const color = isTotal ? TOTAL_COLOR : CORE_COLORS[coreIdx++ % CORE_COLORS.length];
     seriesEntries.push({
@@ -464,6 +580,11 @@ function updateTooltip(u) {
   for (const r of rows) {
     html += `<div class="u-tooltip-row"><span><span class="u-tooltip-color" style="background:${r.color}"></span>${r.name}</span><b>${r.val.toFixed(1)}%</b></div>`;
   }
+  const processes = getProcessesForDisplayIndex(idx);
+  if (processes.length) {
+    html += '<div class="u-tooltip-section">Top 进程（占总 CPU）</div>';
+    html += renderProcessRows(processes);
+  }
   tip.innerHTML = html;
   tip.style.display = 'block';
 
@@ -480,8 +601,8 @@ function buildSeriesList() {
   const list = document.getElementById('seriesList');
   list.innerHTML = '';
   let coreIdx = 0;
-  for (let i = 0; i < columns.length; i++) {
-    const name = columns[i];
+  for (let i = 0; i < cpuColumns.length; i++) {
+    const name = cpuColumns[i];
     const arr = rawData.series[i];
     let max = -Infinity, sum = 0, count = 0;
     for (let j = 0; j < arr.length; j++) {
@@ -509,7 +630,7 @@ function buildSeriesList() {
 
 function computeSpikes() {
   const threshold = +document.getElementById('threshold').value;
-  const totalIdx = columns.findIndex(c => c.toLowerCase() === 'total');
+  const totalIdx = cpuColumns.findIndex(c => c.toLowerCase() === 'total');
   if (totalIdx < 0) { spikes = []; renderSpikes(); return; }
   const totalArr = rawData.series[totalIdx];
   const ts = rawData.ts;
@@ -544,10 +665,15 @@ function renderSpikes() {
     const timeStr = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(),3)}`;
     const item = document.createElement('div');
     item.className = 'spike-item';
+    const processes = getProcessesForRawIndex(s.idx);
+    const processHtml = processes.length
+      ? `<div class="spike-procs">${processes.map(p => `${escapeHtml(p.name)} ${p.cpu.toFixed(1)}%`).join(' · ')}</div>`
+      : '';
     item.innerHTML = `
       <span class="spike-val">${s.val.toFixed(1)}%</span>
       <div class="spike-time">${timeStr}</div>
       <div style="color:#8b949e;font-size:10px;">持续 ${s.duration} 个采样点</div>
+      ${processHtml}
     `;
     item.addEventListener('click', () => jumpToTime(s.time));
     list.appendChild(item);
@@ -568,7 +694,7 @@ function jumpToTime(t) {
 
 function updateStats() {
   const bar = document.getElementById('statsBar');
-  const totalIdx = columns.findIndex(c => c.toLowerCase() === 'total');
+  const totalIdx = cpuColumns.findIndex(c => c.toLowerCase() === 'total');
   if (totalIdx < 0) { bar.innerHTML = ''; return; }
   const arr = rawData.series[totalIdx];
   let max = 0, sum = 0, count = 0;
@@ -620,16 +746,16 @@ document.getElementById('resetZoom').addEventListener('click', () => {
   if (plot && rawData) plot.setScale('x', { min: rawData.ts[0], max: rawData.ts[rawData.ts.length-1] });
 });
 document.getElementById('onlyTotal').addEventListener('click', () => {
-  for (let i = 0; i < columns.length; i++) {
-    const v = columns[i].toLowerCase() === 'total';
-    seriesVisibility[columns[i]] = v;
+  for (let i = 0; i < cpuColumns.length; i++) {
+    const v = cpuColumns[i].toLowerCase() === 'total';
+    seriesVisibility[cpuColumns[i]] = v;
     if (plot) plot.setSeries(i+1, { show: v });
   }
   buildSeriesList();
 });
 document.getElementById('showAll').addEventListener('click', () => {
-  for (let i = 0; i < columns.length; i++) {
-    seriesVisibility[columns[i]] = true;
+  for (let i = 0; i < cpuColumns.length; i++) {
+    seriesVisibility[cpuColumns[i]] = true;
     if (plot) plot.setSeries(i+1, { show: true });
   }
   buildSeriesList();
