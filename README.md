@@ -15,7 +15,7 @@ chmod +x cpu_monitor.sh
 ./cpu_monitor.sh
 
 # 后台运行
-nohup ./cpu_monitor.sh &
+nohup ./cpu_monitor.sh >/dev/null 2>&1 &
 
 # 查看后台进程
 ps aux | grep cpu_monitor
