@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>CPU 使用率曲线查看器</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.min.css">
+<script src="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.iife.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #0d1117;
+    color: #c9d1d9;
+    font-size: 13px;
+  }
+  header {
+    padding: 12px 20px;
+    background: #161b22;
+    border-bottom: 1px solid #30363d;
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  h1 { font-size: 16px; margin: 0; color: #58a6ff; font-weight: 600; }
+  .drop-zone {
+    flex: 1;
+    min-width: 240px;
+    padding: 8px 16px;
+    border: 2px dashed #30363d;
+    border-radius: 6px;
+    text-align: center;
+    cursor: pointer;
+    transition: all .15s;
+    background: #0d1117;
+  }
+  .drop-zone:hover, .drop-zone.dragover {
+    border-color: #58a6ff;
+    background: #161b22;
+  }
+  .drop-zone input { display: none; }
+  .stats-bar { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .stat { display: flex; flex-direction: column; gap: 2px; }
+  .stat-label { color: #8b949e; font-size: 11px; }
+  .stat-value { font-weight: 600; font-size: 14px; color: #58a6ff; }
+  .stat-value.warn { color: #f0883e; }
+  .stat-value.danger { color: #f85149; }
+
+  main {
+    display: grid;
+    grid-template-columns: 1fr 320px;
+    gap: 12px;
+    padding: 12px;
+    height: calc(100vh - 64px);
+  }
+  .chart-wrap {
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 4px 8px; }
+  .toolbar label { display: flex; gap: 4px; align-items: center; cursor: pointer; user-select: none; }
+  .toolbar input[type=number], .toolbar select {
+    background: #0d1117; border: 1px solid #30363d; color: #c9d1d9;
+    padding: 3px 6px; border-radius: 4px;
+  }
+  .toolbar input[type=number] { width: 60px; }
+  button {
+    background: #21262d; border: 1px solid #30363d; color: #c9d1d9;
+    padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { background: #30363d; border-color: #58a6ff; }
+
+  #chart { flex: 1; min-height: 0; position: relative; }
+
+  .sidebar {
+    background: #161b22; border: 1px solid #30363d; border-radius: 6px;
+    padding: 12px; overflow: hidden; display: flex; flex-direction: column; gap: 12px;
+  }
+  .panel-title {
+    font-size: 12px; text-transform: uppercase; color: #8b949e;
+    letter-spacing: .5px; margin: 0 0 6px 0;
+    border-bottom: 1px solid #30363d; padding-bottom: 4px;
+  }
+  .series-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+  .series-item { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 4px; cursor: pointer; }
+  .series-item:hover { background: #21262d; }
+  .series-color { width: 14px; height: 14px; border-radius: 3px; flex-shrink: 0; }
+  .series-name { flex: 1; font-family: ui-monospace, monospace; font-size: 12px; }
+  .series-stat { color: #8b949e; font-size: 11px; font-variant-numeric: tabular-nums; }
+
+  .spike-list { flex: 1; overflow-y: auto; border-top: 1px solid #30363d; padding-top: 8px; }
+  .spike-item {
+    padding: 6px 8px; border-radius: 4px; cursor: pointer;
+    border-left: 3px solid #f85149; background: #21262d;
+    margin-bottom: 4px; font-family: ui-monospace, monospace; font-size: 11px;
+  }
+  .spike-item:hover { background: #30363d; }
+  .spike-time { color: #58a6ff; }
+  .spike-val { color: #f85149; float: right; font-weight: 600; }
+
+  .progress-overlay {
+    position: fixed; inset: 0; background: rgba(13, 17, 23, .85);
+    display: none; align-items: center; justify-content: center;
+    flex-direction: column; gap: 12px; z-index: 100;
+  }
+  .progress-overlay.active { display: flex; }
+  .progress-bar { width: 320px; height: 6px; background: #21262d; border-radius: 3px; overflow: hidden; }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, #58a6ff, #2ea043); width: 0%; transition: width .1s; }
+  .progress-text { font-family: ui-monospace, monospace; font-size: 12px; }
+
+  .u-tooltip {
+    position: absolute; pointer-events: none;
+    background: rgba(22, 27, 34, .96); border: 1px solid #58a6ff;
+    border-radius: 4px; padding: 8px 10px;
+    font-size: 11px; font-family: ui-monospace, monospace;
+    z-index: 50; min-width: 220px; box-shadow: 0 4px 12px rgba(0,0,0,.5);
+  }
+  .u-tooltip-row { display: flex; justify-content: space-between; gap: 12px; line-height: 1.5; }
+  .u-tooltip-time { color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 4px; margin-bottom: 4px; }
+  .u-tooltip-color { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+
+  .empty-state {
+    display: flex; align-items: center; justify-content: center;
+    height: 100%; color: #6e7681; text-align: center; flex-direction: column; gap: 8px;
+  }
+  .empty-state .big { font-size: 48px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>⚡ CPU 曲线查看器</h1>
+  <label class="drop-zone" id="dropZone">
+    <input type="file" id="fileInput" accept=".log,.csv,.txt">
+    <span id="dropText">点击或拖拽 CSV/LOG 文件到此处</span>
+  </label>
+  <div class="stats-bar" id="statsBar"></div>
+</header>
+
+<main>
+  <div class="chart-wrap">
+    <div class="toolbar">
+      <label>毛刺阈值 <input type="number" id="threshold" value="90" min="0" max="100" step="1">%</label>
+      <label><input type="checkbox" id="showThreshold" checked> 显示阈值线</label>
+      <label>降采样
+        <select id="downsample">
+          <option value="auto">自动</option>
+          <option value="1">不降采样</option>
+          <option value="2">2x</option>
+          <option value="5">5x</option>
+          <option value="10">10x</option>
+          <option value="50">50x</option>
+        </select>
+      </label>
+      <button id="resetZoom">↺ 重置缩放</button>
+      <button id="onlyTotal">仅看总占用</button>
+      <button id="showAll">显示全部</button>
+      <button id="exportPng">📷 导出 PNG</button>
+      <span style="color: #6e7681; margin-left: auto;">框选缩放 · 双击重置 · 阈值线高亮毛刺</span>
+    </div>
+    <div id="chart">
+      <div class="empty-state" id="emptyState">
+        <div class="big">📈</div>
+        <div>选择一个 CPU 日志文件开始</div>
+        <div style="font-size: 11px;">支持格式：timestamp,total,core0,core1,...</div>
+      </div>
+    </div>
+  </div>
+
+  <aside class="sidebar">
+    <div>
+      <h3 class="panel-title">数据系列</h3>
+      <div class="series-list" id="seriesList"></div>
+    </div>
+    <div style="display: flex; flex-direction: column; min-height: 0; flex: 1;">
+      <h3 class="panel-title">毛刺时刻 <span id="spikeCount" style="color: #f85149;"></span></h3>
+      <div class="spike-list" id="spikeList"></div>
+    </div>
+  </aside>
+</main>
+
+<div class="progress-overlay" id="progressOverlay">
+  <div class="progress-text" id="progressText">解析中…</div>
+  <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+</div>
+
+<script>
+const TOTAL_COLOR = '#ffd33d';
+const CORE_COLORS = ['#58a6ff','#3fb950','#a371f7','#79c0ff','#56d364','#bc8cff','#7ee787','#8cc8ff','#ff7b72','#f0883e','#ffa657','#ff9492','#c9d1d9','#d29922','#f85149'];
+function colorFor(name, i) {
+  return name.toLowerCase() === 'total' ? TOTAL_COLOR : CORE_COLORS[i % CORE_COLORS.length];
+}
+
+let rawData = null;
+let plot = null;
+let columns = [];
+let spikes = [];
+let currentDownsample = 1;
+const seriesVisibility = {};
+
+const fileInput = document.getElementById('fileInput');
+const dropZone = document.getElementById('dropZone');
+const dropText = document.getElementById('dropText');
+
+['dragenter','dragover'].forEach(e => dropZone.addEventListener(e, ev => {
+  ev.preventDefault(); dropZone.classList.add('dragover');
+}));
+['dragleave','drop'].forEach(e => dropZone.addEventListener(e, ev => {
+  ev.preventDefault(); dropZone.classList.remove('dragover');
+}));
+dropZone.addEventListener('drop', ev => {
+  if (ev.dataTransfer.files.length) loadFile(ev.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', e => {
+  if (e.target.files.length) loadFile(e.target.files[0]);
+});
+
+async function loadFile(file) {
+  dropText.textContent = file.name + ' (' + (file.size/1024/1024).toFixed(2) + ' MB)';
+  showProgress(true, '准备解析…');
+
+  const totalSize = file.size;
+  let processedBytes = 0;
+  const decoder = new TextDecoder('utf-8');
+  const reader = file.stream().getReader();
+
+  let header = null;
+  let leftover = '';
+  const tsChunks = [];
+  const seriesChunks = [];
+  let numCols = 0;
+  let rowCount = 0;
+  let lastUpdate = performance.now();
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    processedBytes += value.byteLength;
+    const chunk = leftover + decoder.decode(value, { stream: true });
+    const lines = chunk.split('\n');
+    leftover = lines.pop();
+
+    for (const line of lines) {
+      if (!line) continue;
+      if (header === null) {
+        header = line.split(',').map(s => s.trim());
+        columns = header.slice(1);
+        numCols = columns.length;
+        for (let i = 0; i < numCols; i++) seriesChunks.push([]);
+        continue;
+      }
+      const parts = line.split(',');
+      if (parts.length < numCols + 1) continue;
+      const t = Date.parse(parts[0]);
+      if (isNaN(t)) continue;
+      tsChunks.push(t / 1000);
+      for (let i = 0; i < numCols; i++) {
+        const v = +parts[i+1];
+        seriesChunks[i].push(isNaN(v) ? null : v);
+      }
+      rowCount++;
+    }
+    const now = performance.now();
+    if (now - lastUpdate > 50) {
+      updateProgress(processedBytes / totalSize, `已解析 ${rowCount.toLocaleString()} 行 (${(processedBytes/1024/1024).toFixed(1)} MB)`);
+      lastUpdate = now;
+      await new Promise(r => setTimeout(r, 0));
+    }
+  }
+  if (leftover) {
+    const parts = leftover.split(',');
+    if (parts.length >= numCols + 1) {
+      const t = Date.parse(parts[0]);
+      if (!isNaN(t)) {
+        tsChunks.push(t / 1000);
+        for (let i = 0; i < numCols; i++) {
+          const v = +parts[i+1];
+          seriesChunks[i].push(isNaN(v) ? null : v);
+        }
+        rowCount++;
+      }
+    }
+  }
+
+  updateProgress(1, '构建数据结构…');
+  await new Promise(r => setTimeout(r, 10));
+
+  const ts = new Float64Array(tsChunks);
+  const series = seriesChunks.map(arr => Float32Array.from(arr));
+
+  rawData = { ts, series };
+  buildSeriesList();
+  computeSpikes();
+  renderChart();
+  updateStats();
+  document.getElementById('emptyState').style.display = 'none';
+  showProgress(false);
+}
+
+function showProgress(show, text) {
+  const o = document.getElementById('progressOverlay');
+  if (show) { o.classList.add('active'); if (text) document.getElementById('progressText').textContent = text; }
+  else o.classList.remove('active');
+}
+function updateProgress(pct, text) {
+  document.getElementById('progressFill').style.width = (pct*100).toFixed(1) + '%';
+  if (text) document.getElementById('progressText').textContent = text;
+}
+
+// 降采样：取桶内最大值，保留毛刺
+function downsample(ts, values, factor) {
+  if (factor <= 1) return [ts, values];
+  const n = ts.length;
+  const outLen = Math.ceil(n / factor);
+  const outT = new Float64Array(outLen);
+  const outV = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = i * factor;
+    const end = Math.min(start + factor, n);
+    let maxV = -Infinity, maxIdx = start;
+    for (let j = start; j < end; j++) {
+      const v = values[j];
+      if (v != null && v > maxV) { maxV = v; maxIdx = j; }
+    }
+    outT[i] = ts[maxIdx];
+    outV[i] = maxV === -Infinity ? NaN : maxV;
+  }
+  return [outT, outV];
+}
+
+// 默认不降采样（保证显示真实值）；只在数据非常大时才降采样
+function autoDownsampleFactor(n, threshold = 500000, targetPoints = 200000) {
+  if (n <= threshold) return 1;
+  return Math.ceil(n / targetPoints);
+}
+
+// 默认只显示 total，其他核默认隐藏（避免单核 100% 噪声盖住 total 曲线）
+function getSeriesVisible(name) {
+  if (seriesVisibility[name] !== undefined) return seriesVisibility[name];
+  return name.toLowerCase() === 'total';
+}
+
+function renderChart() {
+  if (!rawData) return;
+  if (plot) { plot.destroy(); plot = null; }
+
+  const dsSel = document.getElementById('downsample').value;
+  const factor = dsSel === 'auto' ? autoDownsampleFactor(rawData.ts.length) : +dsSel;
+  currentDownsample = factor;
+
+  let ts = rawData.ts;
+  const seriesData = [];
+  for (let i = 0; i < rawData.series.length; i++) {
+    const [t, v] = downsample(rawData.ts, rawData.series[i], factor);
+    if (i === 0) ts = t;
+    seriesData.push(v);
+  }
+
+  const data = [ts, ...seriesData];
+
+  const seriesConfig = [{}];
+  // 先收集所有系列配置
+  const seriesEntries = [];
+  let coreIdx = 0;
+  for (let i = 0; i < columns.length; i++) {
+    const c = columns[i];
+    const isTotal = c.toLowerCase() === 'total';
+    const color = isTotal ? TOTAL_COLOR : CORE_COLORS[coreIdx++ % CORE_COLORS.length];
+    seriesEntries.push({
+      origIdx: i,
+      isTotal,
+      cfg: {
+        label: c,
+        stroke: color,
+        width: isTotal ? 2.5 : 1,
+        show: getSeriesVisible(c),
+        points: { show: false },
+        spanGaps: true,
+      },
+    });
+  }
+  for (const e of seriesEntries) seriesConfig.push(e.cfg);
+
+  const chartEl = document.getElementById('chart');
+  const rect = chartEl.getBoundingClientRect();
+
+  const threshold = +document.getElementById('threshold').value;
+  const showThreshold = document.getElementById('showThreshold').checked;
+
+  const opts = {
+    width: rect.width,
+    height: rect.height,
+    scales: { x: { time: true }, y: { range: [0, 100] } },
+    axes: [
+      { stroke: '#8b949e', grid: { stroke: '#21262d' }, ticks: { stroke: '#21262d' } },
+      { stroke: '#8b949e', grid: { stroke: '#21262d' }, ticks: { stroke: '#21262d' },
+        values: (u, v) => v.map(x => x + '%') },
+    ],
+    series: seriesConfig,
+    cursor: {
+      drag: { x: true, y: false, uni: 50 },
+      points: { size: 6 },
+    },
+    legend: { show: false },
+    hooks: {
+      draw: [u => {
+        if (!showThreshold) return;
+        const ctx = u.ctx;
+        const y = u.valToPos(threshold, 'y', true);
+        ctx.save();
+        ctx.strokeStyle = '#f0883e';
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(u.bbox.left, y);
+        ctx.lineTo(u.bbox.left + u.bbox.width, y);
+        ctx.stroke();
+        ctx.restore();
+      }],
+      setCursor: [u => updateTooltip(u)],
+    },
+  };
+
+  plot = new uPlot(opts, data, chartEl);
+
+  let tip = chartEl.querySelector('.u-tooltip');
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.className = 'u-tooltip';
+    tip.style.display = 'none';
+    chartEl.appendChild(tip);
+  }
+}
+
+function updateTooltip(u) {
+  const chartEl = document.getElementById('chart');
+  const tip = chartEl.querySelector('.u-tooltip');
+  if (!tip) return;
+  const { left, top, idx } = u.cursor;
+  if (idx == null || left < 0) { tip.style.display = 'none'; return; }
+  const x = u.data[0][idx];
+  if (x == null) { tip.style.display = 'none'; return; }
+
+  const date = new Date(x * 1000);
+  const pad = (n, w=2) => String(n).padStart(w,'0');
+  const timeStr = `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(),3)}`;
+
+  let html = `<div class="u-tooltip-row u-tooltip-time">${timeStr}</div>`;
+  const rows = [];
+  for (let i = 1; i < u.data.length; i++) {
+    if (!u.series[i].show) continue;
+    const v = u.data[i][idx];
+    if (v == null || isNaN(v)) continue;
+    rows.push({ name: u.series[i].label, val: v, color: u.series[i].stroke });
+  }
+  rows.sort((a,b) => b.val - a.val);
+  for (const r of rows) {
+    html += `<div class="u-tooltip-row"><span><span class="u-tooltip-color" style="background:${r.color}"></span>${r.name}</span><b>${r.val.toFixed(1)}%</b></div>`;
+  }
+  tip.innerHTML = html;
+  tip.style.display = 'block';
+
+  const rect = chartEl.getBoundingClientRect();
+  let tx = left + 15;
+  let ty = top + 15;
+  if (tx + tip.offsetWidth > rect.width) tx = left - tip.offsetWidth - 15;
+  if (ty + tip.offsetHeight > rect.height) ty = top - tip.offsetHeight - 15;
+  tip.style.left = tx + 'px';
+  tip.style.top = ty + 'px';
+}
+
+function buildSeriesList() {
+  const list = document.getElementById('seriesList');
+  list.innerHTML = '';
+  let coreIdx = 0;
+  for (let i = 0; i < columns.length; i++) {
+    const name = columns[i];
+    const arr = rawData.series[i];
+    let max = -Infinity, sum = 0, count = 0;
+    for (let j = 0; j < arr.length; j++) {
+      const v = arr[j];
+      if (v != null && !isNaN(v)) { if (v > max) max = v; sum += v; count++; }
+    }
+    const avg = count ? sum/count : 0;
+    const isTotal = name.toLowerCase() === 'total';
+    const color = isTotal ? TOTAL_COLOR : CORE_COLORS[coreIdx++ % CORE_COLORS.length];
+    const item = document.createElement('div');
+    item.className = 'series-item';
+    item.innerHTML = `
+      <input type="checkbox" ${getSeriesVisible(name)?'checked':''}>
+      <span class="series-color" style="background:${color}"></span>
+      <span class="series-name" style="${isTotal?'font-weight:600;':''}">${name}</span>
+      <span class="series-stat">avg ${avg.toFixed(1)} · max ${max.toFixed(1)}</span>
+    `;
+    item.querySelector('input').addEventListener('change', e => {
+      seriesVisibility[name] = e.target.checked;
+      if (plot) plot.setSeries(i+1, { show: e.target.checked });
+    });
+    list.appendChild(item);
+  }
+}
+
+function computeSpikes() {
+  const threshold = +document.getElementById('threshold').value;
+  const totalIdx = columns.findIndex(c => c.toLowerCase() === 'total');
+  if (totalIdx < 0) { spikes = []; renderSpikes(); return; }
+  const totalArr = rawData.series[totalIdx];
+  const ts = rawData.ts;
+
+  spikes = [];
+  let inSpike = false;
+  let startIdx = 0, peakIdx = 0, peakVal = 0;
+  for (let i = 0; i < totalArr.length; i++) {
+    const v = totalArr[i];
+    if (v != null && !isNaN(v) && v >= threshold) {
+      if (!inSpike) { inSpike = true; startIdx = i; peakIdx = i; peakVal = v; }
+      else if (v > peakVal) { peakIdx = i; peakVal = v; }
+    } else if (inSpike) {
+      spikes.push({ idx: peakIdx, startIdx, endIdx: i-1, time: ts[peakIdx], val: peakVal, duration: i - startIdx });
+      inSpike = false;
+    }
+  }
+  if (inSpike) spikes.push({ idx: peakIdx, startIdx, endIdx: totalArr.length-1, time: ts[peakIdx], val: peakVal, duration: totalArr.length - startIdx });
+
+  spikes.sort((a,b) => b.val - a.val);
+  renderSpikes();
+}
+
+function renderSpikes() {
+  const list = document.getElementById('spikeList');
+  document.getElementById('spikeCount').textContent = `共 ${spikes.length} 次`;
+  list.innerHTML = '';
+  const show = spikes.slice(0, 200);
+  for (const s of show) {
+    const date = new Date(s.time * 1000);
+    const pad = (n, w=2) => String(n).padStart(w,'0');
+    const timeStr = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(),3)}`;
+    const item = document.createElement('div');
+    item.className = 'spike-item';
+    item.innerHTML = `
+      <span class="spike-val">${s.val.toFixed(1)}%</span>
+      <div class="spike-time">${timeStr}</div>
+      <div style="color:#8b949e;font-size:10px;">持续 ${s.duration} 个采样点</div>
+    `;
+    item.addEventListener('click', () => jumpToTime(s.time));
+    list.appendChild(item);
+  }
+  if (spikes.length > 200) {
+    const more = document.createElement('div');
+    more.style.cssText = 'color:#8b949e;text-align:center;padding:8px;font-size:11px;';
+    more.textContent = `还有 ${spikes.length - 200} 条（仅显示峰值最高的 200 条）`;
+    list.appendChild(more);
+  }
+}
+
+function jumpToTime(t) {
+  if (!plot) return;
+  const half = 5;
+  plot.setScale('x', { min: t - half, max: t + half });
+}
+
+function updateStats() {
+  const bar = document.getElementById('statsBar');
+  const totalIdx = columns.findIndex(c => c.toLowerCase() === 'total');
+  if (totalIdx < 0) { bar.innerHTML = ''; return; }
+  const arr = rawData.series[totalIdx];
+  let max = 0, sum = 0, count = 0;
+  const buckets = [];
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (v != null && !isNaN(v)) {
+      if (v > max) max = v;
+      sum += v; count++;
+      buckets.push(v);
+    }
+  }
+  const avg = count ? sum/count : 0;
+  buckets.sort((a,b)=>a-b);
+  const p95 = buckets[Math.floor(buckets.length*0.95)] || 0;
+  const p99 = buckets[Math.floor(buckets.length*0.99)] || 0;
+  const threshold = +document.getElementById('threshold').value;
+  let over = 0;
+  for (let i = 0; i < buckets.length; i++) if (buckets[i] >= threshold) over++;
+  const pct = count ? (over/count*100) : 0;
+  const dur = rawData.ts[rawData.ts.length-1] - rawData.ts[0];
+
+  bar.innerHTML = `
+    <div class="stat"><span class="stat-label">采样点</span><span class="stat-value">${count.toLocaleString()}</span></div>
+    <div class="stat"><span class="stat-label">时间跨度</span><span class="stat-value">${formatDuration(dur)}</span></div>
+    <div class="stat"><span class="stat-label">平均</span><span class="stat-value">${avg.toFixed(1)}%</span></div>
+    <div class="stat"><span class="stat-label">P95</span><span class="stat-value">${p95.toFixed(1)}%</span></div>
+    <div class="stat"><span class="stat-label">P99</span><span class="stat-value ${p99>=90?'warn':''}">${p99.toFixed(1)}%</span></div>
+    <div class="stat"><span class="stat-label">峰值</span><span class="stat-value ${max>=90?'danger':''}">${max.toFixed(1)}%</span></div>
+    <div class="stat"><span class="stat-label">超${threshold}%</span><span class="stat-value ${pct>5?'danger':pct>1?'warn':''}">${over.toLocaleString()} (${pct.toFixed(2)}%)</span></div>
+    <div class="stat"><span class="stat-label">降采样</span><span class="stat-value">${currentDownsample}x</span></div>
+  `;
+}
+
+function formatDuration(s) {
+  if (s < 60) return s.toFixed(1) + 's';
+  if (s < 3600) return (s/60).toFixed(1) + 'm';
+  return (s/3600).toFixed(2) + 'h';
+}
+
+document.getElementById('threshold').addEventListener('change', () => {
+  if (!rawData) return;
+  computeSpikes(); updateStats();
+  if (plot) plot.redraw();
+});
+document.getElementById('showThreshold').addEventListener('change', () => { if (plot) plot.redraw(); });
+document.getElementById('downsample').addEventListener('change', () => { if (rawData) renderChart(); });
+document.getElementById('resetZoom').addEventListener('click', () => {
+  if (plot && rawData) plot.setScale('x', { min: rawData.ts[0], max: rawData.ts[rawData.ts.length-1] });
+});
+document.getElementById('onlyTotal').addEventListener('click', () => {
+  for (let i = 0; i < columns.length; i++) {
+    const v = columns[i].toLowerCase() === 'total';
+    seriesVisibility[columns[i]] = v;
+    if (plot) plot.setSeries(i+1, { show: v });
+  }
+  buildSeriesList();
+});
+document.getElementById('showAll').addEventListener('click', () => {
+  for (let i = 0; i < columns.length; i++) {
+    seriesVisibility[columns[i]] = true;
+    if (plot) plot.setSeries(i+1, { show: true });
+  }
+  buildSeriesList();
+});
+document.getElementById('exportPng').addEventListener('click', () => {
+  if (!plot) return;
+  const canvas = plot.ctx.canvas;
+  const a = document.createElement('a');
+  a.download = 'cpu_chart.png';
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+});
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  if (!plot) return;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    const rect = document.getElementById('chart').getBoundingClientRect();
+    plot.setSize({ width: rect.width, height: rect.height });
+  }, 100);
+});
+</script>
+
+</body>
+</html>
